@@ -699,6 +699,8 @@ class Ventana(QMainWindow):
         g = QGridLayout()
         g.setSpacing(5)
         escenas = (
+            ("Régimen 200 °C", "Estable a 200 °C, sin perturbaciones ni eventos: punto de partida "
+                               "para probar a mano", self._escena_regimen),
             ("Arranque en frío", "25 → 200 °C con el PID de Marlin", self._escena_frio),
             ("Imprimir", "Filamento a 4 mm/s y luego ventilador al 100 %", self._escena_imprimir),
             ("Golpe brusco (D)", "Se pierden 20 W de golpe: mirá el D en los primeros segundos",
@@ -928,6 +930,10 @@ class Ventana(QMainWindow):
 
     def _en(self, t, fn):
         self.eventos.append((t, fn))
+
+    def _escena_regimen(self):
+        self._base_escena(nota="Régimen a 200 °C con las ganancias de Marlin y sin perturbaciones. "
+                               "Desde acá se puede cambiar cualquier cosa a mano.")
 
     def _escena_frio(self):
         self._base_escena(True, "Arranque en frío: con e > 10 °C Marlin pone el 100 % (fuera de la banda "
