@@ -26,9 +26,11 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                                QSlider, QSplitter, QVBoxLayout, QWidget)
 
 import estilo as E
-from modelo import (MODO_FALLA, MODO_MAX, MODO_OFF, MODO_PID, NOMBRE_MODO, Parametros,
-                    Simulador, autotune_m303, ganancia_critica)
+from modelo import (AMBIENTE_NOMINAL, MODO_FALLA, MODO_MAX, MODO_OFF, MODO_PID, NOMBRE_MODO,
+                    SP_NOMINAL, Parametros, Simulador, autotune_m303, ganancia_critica,
+                    margen_actuador)
 
+SP = int(SP_NOMINAL)            # referencia nominal (PLA a 210 °C), para los textos
 AQUI = os.path.dirname(os.path.abspath(__file__))
 CARPETA_CAPTURAS = os.path.join(AQUI, "capturas")
 MARLIN = (28.72, 2.62, 78.81)
@@ -695,17 +697,21 @@ class Ventana(QMainWindow):
 
     def _tarjeta_escenas(self):
         caja, lay = tarjeta("Escenas para la demostración",
-                            "Cada escena arranca desde el régimen a 200 °C (salvo el arranque en frío).")
+                            f"Cada escena arranca desde el régimen a {SP} °C (salvo el arranque en frío).")
         g = QGridLayout()
         g.setSpacing(5)
         escenas = (
-            ("Régimen 200 °C", "Estable a 200 °C, sin perturbaciones ni eventos: punto de partida "
-                               "para probar a mano", self._escena_regimen),
-            ("Arranque en frío", "25 → 200 °C con el PID de Marlin", self._escena_frio),
+            ("★ Caso completo", f"Arranque en frío → régimen a {SP} °C → imprime (filamento + ventilador) "
+                                "→ termina de imprimir. Todo el lazo en una sola captura",
+             self._escena_completa),
+            (f"Régimen {SP} °C", f"Estable a {SP} °C, sin perturbaciones ni eventos: punto de partida "
+                                 "para probar a mano", self._escena_regimen),
+            ("Arranque en frío", f"25 → {SP} °C con el PID de Marlin", self._escena_frio),
             ("Imprimir", "Filamento a 4 mm/s y luego ventilador al 100 %", self._escena_imprimir),
             ("Golpe brusco (D)", "Se pierden 20 W de golpe: mirá el D en los primeros segundos",
              self._escena_golpe),
-            ("Patada derivativa", "D sobre el error + escalón de θi 200 → 205 °C", self._escena_patada),
+            ("Patada derivativa", f"D sobre el error + escalón de θi {SP} → {SP + 5} °C",
+             self._escena_patada),
             ("P oscilando (Ku)", "Solo P con Kp = Ku: oscilación sostenida (ensayo de Ziegler-Nichols)",
              self._escena_ku),
             ("Sin I: error fijo", "Se apaga el integral y se prende el ventilador: queda error permanente (tipo 0)",
@@ -774,7 +780,7 @@ class Ventana(QMainWindow):
         self.s_fil = Deslizador("Caudal de filamento frío (θPI)", 0, 20, 0, 0.5, 1, " mm/s",
                                 "Filamento de 1,75 mm. 4 mm/s ≈ 9,6 mm³/s, una impresión rápida")
         self.s_fil.cambio.connect(lambda v: setattr(self.sim, "flujo", v))
-        self.s_amb = Deslizador("Temperatura ambiente (θPE)", 0, 45, 25, 1, 0, " °C")
+        self.s_amb = Deslizador("Temperatura ambiente (θPE)", 5, 45, 25, 1, 0, " °C")
         self.s_amb.cambio.connect(lambda v: setattr(self.sim, "ambiente", v))
         for s in (self.s_fan, self.s_fil, self.s_amb):
             lay.addWidget(s)
@@ -817,12 +823,12 @@ class Ventana(QMainWindow):
 
     def _tarjeta_referencia(self):
         caja, lay = tarjeta("Referencia y carga")
-        self.s_sp = Deslizador("θi · temperatura pedida (M104)", 0, 260, 200, 1, 0, " °C",
+        self.s_sp = Deslizador("θi · temperatura pedida (M104)", 0, 260, SP, 1, 0, " °C",
                                "0 = calefactor apagado")
         self.s_sp.cambio.connect(lambda v: setattr(self.sim, "setpoint", v))
         lay.addWidget(self.s_sp)
         fila = QHBoxLayout()
-        for v in (0, 190, 200, 210, 230):
+        for v in (0, 200, 210, 220, 230):
             fila.addWidget(boton(f"{v}", f"θi = {v} °C", lambda _=False, v=v: self.s_sp.fijar(v, True),
                                  "segmento"))
         lay.addLayout(fila)
@@ -836,7 +842,7 @@ class Ventana(QMainWindow):
         caja, lay = tarjeta("Protecciones del firmware",
                             "No son la ley de control: detienen la máquina. Thermal runaway: 40 s más de 4 °C "
                             "por debajo de θi. Watch heating: al calentar, +2 °C cada 40 s. "
-                            "MINTEMP 5 °C · MAXTEMP 275 °C.")
+                            "MINTEMP 0 °C · MAXTEMP 275 °C.")
         self.chk_prot = QCheckBox("Protecciones térmicas activadas")
         self.chk_prot.setChecked(True)
         self.chk_prot.toggled.connect(lambda v: setattr(self.sim, "protecciones", v))
@@ -896,7 +902,7 @@ class Ventana(QMainWindow):
         try:
             p = Parametros(**self.sim.p.__dict__)
             p.potencia_max *= self.sim.factor_potencia
-            obj = self.sim.setpoint if self.sim.setpoint > 0 else 200.0
+            obj = self.sim.setpoint if self.sim.setpoint > 0 else SP_NOMINAL
             res = autotune_m303(p, objetivo=obj, ambiente=self.sim.ambiente,
                                 ventilador=self.sim.ventilador)
         finally:
@@ -916,8 +922,8 @@ class Ventana(QMainWindow):
         s = self.sim
         self.eventos.clear()
         self._ganancias_marlin()
-        for d, v in ((self.s_fan, 0), (self.s_fil, 0), (self.s_amb, 25), (self.s_emi, 0),
-                     (self.s_pot, 100), (self.s_sp, 200)):
+        for d, v in ((self.s_fan, 0), (self.s_fil, 0), (self.s_amb, AMBIENTE_NOMINAL), (self.s_emi, 0),
+                     (self.s_pot, 100), (self.s_sp, SP)):
             d.fijar(v, True)
         s.termistor_ok = True
         self.btn_termistor.setText("Desconectar termistor")
@@ -932,13 +938,32 @@ class Ventana(QMainWindow):
         self.eventos.append((t, fn))
 
     def _escena_regimen(self):
-        self._base_escena(nota="Régimen a 200 °C con las ganancias de Marlin y sin perturbaciones. "
+        self._base_escena(nota=f"Régimen a {SP} °C con las ganancias de Marlin y sin perturbaciones. "
                                "Desde acá se puede cambiar cualquier cosa a mano.")
 
     def _escena_frio(self):
         self._base_escena(True, "Arranque en frío: con e > 10 °C Marlin pone el 100 % (fuera de la banda "
                                 "funcional). Al entrar en la banda, el D frena fuerte (la temperatura sube "
                                 "rápido) y el I arranca desde cero.")
+
+    def _escena_completa(self):
+        self._base_escena(True, f"Caso completo. 0–100 s: arranque en frío (100 % fijo, al llegar el D "
+                                f"frena). 100–150 s: régimen a {SP} °C (el I sostiene la potencia). "
+                                "t = 150 s: empieza a imprimir (filamento 5 mm/s + ventilador 100 %, ~10 W): "
+                                "reaccionan P y D, y el I absorbe la perturbación hasta error 0. "
+                                "t = 270 s: termina de imprimir: sobrepasa un poco y el I se descarga. "
+                                "Ventana 'Todo' y capturar en t ≈ 370 s.")
+        self.cmb_ven.setCurrentIndex(len(self.VENTANAS) - 1)       # "Todo"
+
+        def imprimir():
+            self.s_fil.fijar(5, True)
+            self.s_fan.fijar(100, True)
+
+        def terminar():
+            self.s_fil.fijar(0, True)
+            self.s_fan.fijar(0, True)
+        self._en(150, imprimir)
+        self._en(270, terminar)
 
     def _escena_imprimir(self):
         self._base_escena(nota="t = 5 s: filamento a 4 mm/s. t = 60 s: ventilador al 100 %. "
@@ -955,11 +980,11 @@ class Ventana(QMainWindow):
         self._en(5, lambda: self.sim.aplicar_pulso(20, None))
 
     def _escena_patada(self):
-        self._base_escena(nota="D sobre el ERROR (PID de libro): el escalón de θi a 205 °C hace que de/dt "
-                               "sea enorme durante un período: el D satura la salida. Marlin deriva la "
+        self._base_escena(nota=f"D sobre el ERROR (PID de libro): el escalón de θi a {SP + 5} °C hace que "
+                               "de/dt sea enorme durante un período: el D satura la salida. Marlin deriva la "
                                "medición justamente para evitar esta 'patada'. Probalo con 'la medición'.")
         self.cmb_d.setCurrentIndex(1)
-        self._en(5, lambda: self.s_sp.fijar(205, True))
+        self._en(5, lambda: self.s_sp.fijar(SP + 5, True))
 
     def _escena_ku(self):
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -976,8 +1001,8 @@ class Ventana(QMainWindow):
         self.s_kp.fijar(round(Ku, 2), True)
         g = Ku * self.sim.p.potencia_max / self.sim.p.pid_max
         h = self.sim.p.h_amb
-        self.sim.reiniciar(temp_inicial=(g * 200 + h * 25) / (g + h))
-        self.sim._sp_ant = 200
+        self.sim.reiniciar(temp_inicial=(g * SP_NOMINAL + h * AMBIENTE_NOMINAL) / (g + h))
+        self.sim._sp_ant = self.sim.setpoint
         self.sim._tr_estado = "estable"
         self.sim._tr_timer = self.sim.p.tr_periodo
         self.sim.pid_reset = False
@@ -991,9 +1016,11 @@ class Ventana(QMainWindow):
         self._en(40, lambda: self.s_fan.fijar(100, True))
 
     def _escena_recupera(self):
-        self._base_escena(nota="35 W durante 10 s: supera el margen del cartucho (~28 W a 200 °C) y el "
-                               "actuador satura, pero dura poco: el error no pasa 40 s por encima de 4 °C. "
-                               "Es una PERTURBACIÓN: el lazo la corrige y el error vuelve a cero.")
+        margen = margen_actuador(self.sim.p, SP_NOMINAL)
+        self._base_escena(nota=f"35 W durante 10 s: supera el margen del cartucho (~{coma(margen)} W a "
+                               f"{SP} °C) y el actuador satura, pero dura poco: el error no pasa 40 s por "
+                               "encima de 4 °C. Es una PERTURBACIÓN: el lazo la corrige y el error vuelve "
+                               "a cero.")
         self.s_amp.fijar(35)
         self.s_dur.fijar(10)
         self._en(5, lambda: self.sim.aplicar_pulso(35, 10))

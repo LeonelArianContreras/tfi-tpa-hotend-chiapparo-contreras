@@ -53,7 +53,7 @@ PROTECCIONES DEL FIRMWARE (no son la ley de control; detienen la máquina)
     (THERMAL_PROTECTION_PERIOD / HYSTERESIS)
   * Watch heating: al calentar, si en 40 s no sube 2 °C → FALLA.
     (WATCH_TEMP_PERIOD / WATCH_TEMP_INCREASE)
-  * MINTEMP 5 °C / MAXTEMP 275 °C: fallas del transductor.
+  * MINTEMP 0 °C / MAXTEMP 275 °C (config. Ender-3 V2): fallas del transductor.
   Una falla apaga el calefactor hasta reiniciar el firmware: es un error
   permanente, a diferencia de una perturbación, que el lazo corrige.
 """
@@ -80,7 +80,7 @@ class Parametros:
     tiempo_muerto: float = 2.1       # s, cartucho → termistor (calibrado con M303)
     # ---- medición ----
     ruido: float = 0.04              # °C, ruido gaussiano del ADC
-    resolucion: float = 0.1          # °C, resolución de la tabla a ~200 °C
+    resolucion: float = 0.1          # °C, resolución de la tabla a 200-210 °C
     # ---- PID de Marlin (Ender-3 V2) ----
     kp: float = 28.72
     ki: float = 2.62                 # 1/s
@@ -94,11 +94,23 @@ class Parametros:
     watch_periodo: float = 40.0      # s
     watch_incremento: float = 2.0    # °C
     temp_hister: float = 3.0         # TEMP_HYSTERESIS
-    mintemp: float = 5.0             # °C
+    mintemp: float = 0.0             # °C (HEATER_0_MINTEMP de la Ender-3 V2)
     maxtemp: float = 275.0           # °C
     # ---- tiempo ----
     dt_control: float = 0.1          # s, período del PID (aprox. PID_dT)
     sub_pasos: int = 5               # pasos de física por período de control
+
+
+# Referencia nominal del caso de estudio: PLA a 210 °C (Prusament PLA: 210 ± 10 °C)
+SP_NOMINAL = 210.0
+AMBIENTE_NOMINAL = 25.0
+
+
+def margen_actuador(p: "Parametros", setpoint: float = SP_NOMINAL,
+                    factor_potencia: float = 1.0) -> float:
+    """W que le sobran al cartucho para compensar perturbaciones sosteniendo θi:
+    Pmax − h·(θi − 25 °C). Por encima de esto ningún controlador puede sostener θi."""
+    return p.potencia_max * factor_potencia - p.h_amb * (setpoint - AMBIENTE_NOMINAL)
 
 
 # Códigos de estado (se guardan como números en el registro)
@@ -156,7 +168,7 @@ class Simulador:
         self.p = params or Parametros()
         self.rng = random.Random(semilla)
         # ---- entradas que la interfaz puede cambiar en cualquier momento ----
-        self.setpoint = 200.0
+        self.setpoint = SP_NOMINAL
         self.ventilador = 0.0          # 0..1
         self.flujo = 0.0               # mm/s de filamento
         self.ambiente = 25.0           # °C
@@ -312,7 +324,7 @@ class Simulador:
     def _proteger(self, m: float):
         p = self.p
         if m < p.mintemp:
-            return "MINTEMP: termistor desconectado o en corto (lectura < 5 °C)"
+            return f"MINTEMP: termistor desconectado o en corto (lectura < {p.mintemp:.0f} °C)"
         if m > p.maxtemp:
             return "MAXTEMP: la temperatura superó 275 °C"
         sp = self.setpoint
@@ -389,7 +401,7 @@ class Simulador:
         self.t += p.dt_control
 
         qf, ql, qp, qa = self._perturbaciones(self.tb)
-        margen = p.potencia_max * self.factor_potencia - self._perdida_base(self.setpoint)
+        margen = margen_actuador(p, self.setpoint, self.factor_potencia)
         e = self.setpoint - m
         if abs(self.setpoint - self.tb) > 10.0 and self._tr_estado == "estable":
             self.t_fuera_tol += p.dt_control
@@ -405,7 +417,7 @@ class Simulador:
 # ═════════════════════════════════════════════════════════════════════════════
 #  Autoajuste M303 (réplica del algoritmo de relé de Marlin 2.1, PID_autotune)
 # ═════════════════════════════════════════════════════════════════════════════
-def autotune_m303(params: Parametros | None = None, objetivo: float = 200.0,
+def autotune_m303(params: Parametros | None = None, objetivo: float = SP_NOMINAL,
                   ciclos: int = 5, ambiente: float = 25.0, ventilador: float = 0.0):
     """Hace oscilar la temperatura con un relé (calefactor bias±d) alrededor del
     objetivo, mide amplitud y período y aplica Ziegler-Nichols, igual que M303:
@@ -475,7 +487,7 @@ def autotune_m303(params: Parametros | None = None, objetivo: float = 200.0,
     return res
 
 
-def ganancia_critica(params: Parametros | None = None, setpoint: float = 200.0):
+def ganancia_critica(params: Parametros | None = None, setpoint: float = SP_NOMINAL):
     """Ku y Tu "exactos" del modelo: barrido de Kp con P solo (sin banda funcional,
     sin ruido) hasta que la oscilación ni crece ni decae."""
     base = params or Parametros()
@@ -500,7 +512,7 @@ def ganancia_critica(params: Parametros | None = None, setpoint: float = 200.0):
         a2 = np.ptp(x[(t > 180) & (t < 240)])
         return a2 / max(a1, 1e-9), t, x
 
-    lo, hi = 10.0, 200.0
+    lo, hi = 10.0, 200.0             # rango de búsqueda de Kp (cuentas/°C)
     for _ in range(22):
         mid = 0.5 * (lo + hi)
         r, _, _ = razon(mid)
@@ -528,16 +540,18 @@ if __name__ == "__main__":
     Ku, Tu = ganancia_critica(p)
     print(f"Ganancia crítica exacta del modelo (P solo): Ku={Ku:.1f}  Tu={Tu:.1f} s")
 
-    print("\n== Arranque en frío 25 → 200 °C ==")
+    SP = SP_NOMINAL
+    print(f"\n== Arranque en frío 25 → {SP:.0f} °C ==")
     s = Simulador(p)
     s.avanzar(240)
     R = s.registro
-    llega = R["t"][np.argmax(R["m"] >= 199.0)]
-    print(f"llega a 199 °C en {llega:.0f} s · sobrepico máx {R['m'].max():.1f} °C · "
+    llega = R["t"][np.argmax(R["m"] >= SP - 1)]
+    print(f"llega a {SP - 1:.0f} °C en {llega:.0f} s · sobrepico {R['tb'].max() - SP:.1f} °C · "
           f"u en régimen {R['u'][-1]:.0f} cuentas ({R['u'][-1] / 2.55:.0f} %)")
 
-    print("\n== Perturbación vs falla (pulsos en W, desde régimen a 200 °C) ==")
-    for A, d in [(15, 60), (30, 10), (45, 10), (30, 60)]:
+    print(f"\n== Perturbación vs falla (margen del cartucho a {SP:.0f} °C: "
+          f"{margen_actuador(p):.1f} W) ==")
+    for A, d in [(15, 60), (30, 10), (35, 10), (35, 30), (35, 40), (45, 10), (30, 60)]:
         s = Simulador(p); s.reiniciar(en_equilibrio=True)
         s.avanzar(20); s.aplicar_pulso(A, d); s.avanzar(200)
         e = s.registro["e"]
@@ -553,10 +567,10 @@ if __name__ == "__main__":
         print(f"t={tq:3d}s  e={R['e'][k]:5.2f}  P={R['p'][k]:6.1f}  I={R['i'][k]:6.1f}  "
               f"D={R['d'][k]:6.1f}  u={R['u'][k]:6.1f}")
 
-    print("\n== Patada derivativa: escalón 200 → 205 °C ==")
+    print(f"\n== Patada derivativa: escalón {SP:.0f} → {SP + 5:.0f} °C ==")
     for sobre_error in (False, True):
         s = Simulador(p); s.reiniciar(en_equilibrio=True); s.d_sobre_error = sobre_error
-        s.avanzar(10); s.setpoint = 205; s.avanzar(10)
+        s.avanzar(10); s.setpoint = SP + 5; s.avanzar(10)
         R = s.registro
         sel = R["t"] > 10
         print(f"D sobre {'error   ' if sobre_error else 'medición'}: D máx {R['d'][sel].max():6.1f}  "
