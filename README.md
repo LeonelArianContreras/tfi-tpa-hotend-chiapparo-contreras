@@ -4,9 +4,6 @@ Simulación en tiempo real del lazo de control de temperatura del hotend de una 
 Forma parte del Trabajo Final Integrador de **Tecnologías para la Automatización**
 (Contreras · Garcia Chiapparo, K4521).
 
-Para probar los casos de uso paso a paso (oscilación del P, poder del D, hacer fallar el sistema,
-etc.) ver **[CASOS_DE_USO.md](CASOS_DE_USO.md)**.
-
 ---
 
 ## 1. Cómo ejecutarlo
@@ -219,4 +216,3 @@ Todo sale de datos del firmware o se calibra contra ellos; nada está puesto a o
 | `estilo.py` | Colores compartidos por la pantalla y las capturas |
 | `requirements.txt` | Bibliotecas necesarias |
 | `iniciar.bat` | Lanzador para Windows (instala todo la primera vez) |
-| `CASOS_DE_USO.md` | Casos de uso paso a paso para la demostración |
